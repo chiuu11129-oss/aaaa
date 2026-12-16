@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GNSS Logger</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f4f5f7; --card:#fff; --fg:#1c1c1e; --sub:#6b6b70; --accent:#0a6cff; --ok:#1a9c4b; --ng:#d33; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111; --card:#1d1d20; --fg:#f2f2f4; --sub:#9a9aa2; --accent:#4d94ff; --ok:#3ccf74; --ng:#ff6b6b; } }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--fg); font:16px/1.5 -apple-system, "Hiragino Sans", sans-serif; max-width:560px; margin-inline:auto; }
+  h1 { font-size:20px; margin:0 0 12px; }
+  .card { background:var(--card); border-radius:12px; padding:14px; margin-bottom:12px; }
+  .row { display:flex; justify-content:space-between; gap:12px; padding:3px 0; }
+  .row span:first-child { color:var(--sub); }
+  .dot { display:inline-block; width:12px; height:12px; border-radius:50%; background:#999; margin-right:8px; vertical-align:-1px; }
+  .dot.on { background:var(--ok); }
+  button { width:100%; padding:14px; margin-top:8px; border:0; border-radius:10px; font-size:17px; background:var(--accent); color:#fff; }
+  button.sub { background:transparent; color:var(--ng); border:1px solid var(--ng); }
+  button:disabled { opacity:.4; }
+  small { color:var(--sub); display:block; margin-top:8px; }
+  #msg { color:var(--sub); font-size:14px; }
+</style>
+</head>
+<body>
+<h1>GNSS Logger</h1>
+
+<div class="card">
+  <div><span class="dot" id="dot"></span><span id="status">未接続</span></div>
+  <button id="btnConnect">接続(M5Core2-GNSS)</button>
+</div>
+
+<div class="card">
+  <div class="row"><span>蓄積件数</span><b id="count">0</b></div>
+  <div class="row"><span>最新の受信</span><span id="lt">-</span></div>
+  <div class="row"><span>緯度</span><span id="lat">-</span></div>
+  <div class="row"><span>経度</span><span id="lon">-</span></div>
+  <div class="row"><span>モード</span><span id="mode">-</span></div>
+  <div class="row"><span>衛星数</span><span id="sat">-</span></div>
+</div>
+
+<div class="card">
+  <button id="btnSave" disabled>Excelに保存</button>
+  <button id="btnClear" class="sub" disabled>蓄積データをクリア</button>
+  <small>「Excelに保存」で共有画面が開きます。「"ファイル"に保存」から OneDrive を選ぶとパソコンでも開けます。保存してもクリアしない限り蓄積は残ります。</small>
+  <div id="msg"></div>
+</div>
+
+<script>
+const SVC = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const TX  = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';   // Core2 → iPhone (Notify)
+const KEY = 'gnss_records_v1';
+const MODES = {N:'未測位',A:'単独測位',D:'DGNSS',F:'RTK浮動',R:'RTK固定',E:'推測航法',M:'手動',S:'シミュレータ'};
+const $ = id => document.getElementById(id);
+
+let device = null, buf = '', records = [], dirty = false, wakeLock = null;
+const dec = new TextDecoder();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const setStatus = t => $('status').textContent = t;
+const setMsg = t => $('msg').textContent = t;
+const pad = n => String(n).padStart(2, '0');
+function nowStr() { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; }
+
+// ---------- 蓄積(localStorageに5秒ごと/画面を離れるときに保存) ----------
+try { records = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) { records = []; }
+function persist() {
+  if (!dirty) return;
+  try { localStorage.setItem(KEY, JSON.stringify(records)); dirty = false; }
+  catch (e) { setMsg('端末内への一時保存に失敗(容量不足の可能性)。早めにExcel保存してください'); }
+}
+setInterval(persist, 5000);
+addEventListener('pagehide', persist);
+
+function refresh() {
+  $('count').textContent = records.length;
+  const last = records[records.length - 1];
+  if (last) {
+    const f = last.f;
+    $('lt').textContent = last.t; $('lat').textContent = f[2]; $('lon').textContent = f[3];
+    $('mode').textContent = f[6] + ' ' + (MODES[f[6]] || ''); $('sat').textContent = f[7];
+  }
+  $('btnSave').disabled = $('btnClear').disabled = records.length === 0;
+}
+
+function addLine(line) {
+  line = line.trim();
+  if (!line || line.startsWith('date_utc')) return;
+  const f = line.split(',');
+  if (f.length !== 9) return;
+  records.push({ t: nowStr(), f }); dirty = true; refresh();
+}
+
+// ---------- BLE (Nordic UART互換) ----------
+function onData(ev) {
+  buf += dec.decode(ev.target.value, { stream: true });
+  if (buf.length > 1024) buf = '';
+  let i;
+  while ((i = buf.indexOf('\n')) >= 0) { addLine(buf.slice(0, i)); buf = buf.slice(i + 1); }
+}
+async function openGatt() {
+  setStatus('接続中...');
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(SVC);
+  const ch = await svc.getCharacteristic(TX);
+  ch.addEventListener('characteristicvaluechanged', onData);
+  await ch.startNotifications();
+  buf = ''; $('dot').classList.add('on'); setStatus('受信中');
+}
+async function onDisconnected() {
+  $('dot').classList.remove('on');
+  for (let i = 1; i <= 30 && !device.gatt.connected; i++) {
+    setStatus(`切断されました。再接続中...(${i})`);
+    try { await openGatt(); return; } catch (e) { await sleep(2000); }
+  }
+  setStatus('再接続できません。「接続」を押してください');
+}
+$('btnConnect').onclick = async () => {
+  if (!navigator.bluetooth) { setStatus('このブラウザはWeb Bluetooth非対応です。Bluefyで開いてください'); return; }
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'M5Core2' }], optionalServices: [SVC] });
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    await openGatt();
+    keepAwake();
+  } catch (e) { setStatus('接続失敗: ' + e.message); }
+};
+
+// 画面を消灯させない(消えるとBLE受信が止まりやすい)
+async function keepAwake() { try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && device) keepAwake(); });
+
+// ---------- Excel(.xlsx)作成: 無圧縮ZIP + XML を自前で生成 ----------
+const enc = new TextEncoder();
+const crcT = (() => { const t = new Uint32Array(256); for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[i] = c >>> 0; } return t; })();
+function crc32(b) { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = crcT[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+
+function zip(entries) {
+  const d = new Date();
+  const time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+  const date = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  const chunks = [], cds = []; let offset = 0;
+  for (const e of entries) {
+    const name = enc.encode(e.name), crc = crc32(e.data), size = e.data.length;
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true);
+    lh.setUint16(10, time, true); lh.setUint16(12, date, true);
+    lh.setUint32(14, crc, true); lh.setUint32(18, size, true); lh.setUint32(22, size, true);
+    lh.setUint16(26, name.length, true);
+    chunks.push(new Uint8Array(lh.buffer), name, e.data);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true);
+    ch.setUint16(12, time, true); ch.setUint16(14, date, true);
+    ch.setUint32(16, crc, true); ch.setUint32(20, size, true); ch.setUint32(24, size, true);
+    ch.setUint16(28, name.length, true); ch.setUint32(42, offset, true);
+    cds.push(new Uint8Array(ch.buffer), name);
+    offset += 30 + name.length + size;
+  }
+  let cdSize = 0; for (const c of cds) cdSize += c.length;
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true);
+  end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+  return [...chunks, ...cds, new Uint8Array(end.buffer)];
+}
+
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const sCell = (ref, s, st) => s ? `<c r="${ref}" t="inlineStr"${st ? ` s="${st}"` : ''}><is><t>${esc(s)}</t></is></c>` : '';
+const nCell = (ref, s) => (s !== '' && isFinite(Number(s))) ? `<c r="${ref}"><v>${s}</v></c>` : '';
+
+function buildXlsx(recs) {
+  const H = ['受信時刻(iPhone)', '日付(UTC)', '時刻(UTC)', '緯度', '経度', '高度(m)', '速度(km/h)', 'モード', 'モード名', '衛星数', 'HDOP'];
+  const W = [20, 12, 11, 13, 13, 9, 11, 8, 12, 8, 7];
+  const L = 'ABCDEFGHIJK';
+  const x = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+  const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+  const rows = ['<row r="1">' + H.map((h, i) => sCell(L[i] + '1', h, 1)).join('') + '</row>'];
+  recs.forEach((r, i) => {
+    const n = i + 2, f = r.f;
+    rows.push(`<row r="${n}">` + sCell('A' + n, r.t) + sCell('B' + n, f[0]) + sCell('C' + n, f[1]) +
+      nCell('D' + n, f[2]) + nCell('E' + n, f[3]) + nCell('F' + n, f[4]) + nCell('G' + n, f[5]) +
+      sCell('H' + n, f[6]) + sCell('I' + n, MODES[f[6]] || '') + nCell('J' + n, f[7]) + nCell('K' + n, f[8]) + '</row>');
+  });
+  const sheet = x + `<worksheet xmlns="${ns}"><dimension ref="A1:K${recs.length + 1}"/>` +
+    '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+    '<cols>' + W.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('') + '</cols>' +
+    '<sheetData>' + rows.join('') + '</sheetData></worksheet>';
+
+  const files = {
+    '[Content_Types].xml': x + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
+    '_rels/.rels': x + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+    'xl/workbook.xml': x + `<workbook xmlns="${ns}" xmlns:r="${rel}"><sheets><sheet name="測位ログ" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    'xl/_rels/workbook.xml.rels': x + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${rel}/styles" Target="styles.xml"/></Relationships>`,
+    'xl/styles.xml': x + `<styleSheet xmlns="${ns}"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
+    'xl/worksheets/sheet1.xml': sheet
+  };
+  const parts = zip(Object.entries(files).map(([name, s]) => ({ name, data: enc.encode(s) })));
+  return new Blob(parts, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+
+// ---------- 保存 / クリア ----------
+$('btnSave').onclick = async () => {
+  persist();
+  const d = new Date();
+  const name = `gnss_${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.xlsx`;
+  const blob = buildXlsx(records);
+  const file = new File([blob], name, { type: blob.type });
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file] });          // 共有画面 →「"ファイル"に保存」→ OneDrive など
+      setMsg('共有画面から保存しました(キャンセルした場合は未保存です)');
+      return;
+    }
+  } catch (e) { if (e.name === 'AbortError') { setMsg('キャンセルしました'); return; } }
+  const a = document.createElement('a');                 // 共有が使えない場合はダウンロード
+  a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  setMsg('ダウンロードしました: ' + name);
+};
+$('btnClear').onclick = () => {
+  if (!confirm('蓄積データをすべて削除します。Excelに保存していないデータは失われます。')) return;
+  records = []; dirty = true; persist(); refresh(); setMsg('クリアしました');
+};
+
+refresh();
+</script>
+</body>
+</html>
