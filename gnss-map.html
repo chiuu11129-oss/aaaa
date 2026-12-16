@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GNSS Map</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+  html, body { margin:0; height:100%; font:14px/1.4 "Yu Gothic UI", "Meiryo", sans-serif; }
+  body { display:flex; flex-direction:column; }
+  #bar { display:flex; flex-wrap:wrap; gap:8px 18px; align-items:center; padding:8px 12px; background:#f1f3f4; border-bottom:1px solid #ccc; }
+  #bar input[type=number] { width:70px; }
+  #msg { color:#555; }
+  #wrap { flex:1; position:relative; }
+  #map { position:absolute; inset:0; }
+  #legend { position:absolute; left:10px; bottom:26px; background:rgba(255,255,255,.93); padding:10px 12px; border-radius:6px; box-shadow:0 1px 4px rgba(0,0,0,.35); font-size:13px; }
+  #legend .bar { width:200px; height:12px; border-radius:6px; margin:4px 0 2px; background:linear-gradient(to right, hsl(240,95%,48%), hsl(180,95%,48%), hsl(120,95%,48%), hsl(60,95%,48%), hsl(0,95%,48%)); }
+  #legend .lr { display:flex; justify-content:space-between; width:200px; }
+  #legend .m { display:flex; align-items:center; gap:6px; }
+  #legend .d { width:12px; height:12px; border-radius:50%; border:1px solid #888; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <span>APIキー <input id="key" type="password" size="26" placeholder="Google Maps APIキー"> <button id="btnMap">地図を表示</button></span>
+  <span>Excel/CSV <input id="file" type="file" accept=".xlsx,.xls,.csv"></span>
+  <span>高度 下限 <input id="amin" type="number" step="any" placeholder="自動"> 上限 <input id="amax" type="number" step="any" placeholder="自動"> m</span>
+  <span>大きさ <input id="size" type="range" min="16" max="48" value="28"></span>
+  <label><input id="line" type="checkbox"> 軌跡の線</label>
+  <span id="msg"></span>
+</div>
+<div id="wrap">
+  <div id="map"></div>
+  <div id="legend">
+    <b>外側の輪:高度</b>
+    <div class="bar"></div>
+    <div class="lr"><span id="lo">低</span><span id="hi">高</span></div>
+    <div style="margin-top:8px"><b>内側の点:モード</b></div>
+    <div class="m"><span class="d" style="background:#3c6eff"></span>未測位</div>
+    <div class="m"><span class="d" style="background:#00d2e6"></span>単独測位</div>
+    <div class="m"><span class="d" style="background:#ffdc00"></span>DGNSS</div>
+    <div class="m"><span class="d" style="background:#ff8c00"></span>RTK浮動</div>
+    <div class="m"><span class="d" style="background:#ff2828"></span>RTK固定</div>
+    <div class="m"><span class="d" style="background:#aaa"></span>その他/不明</div>
+  </div>
+</div>
+
+<script>
+const MODES = { N:['未測位','#3c6eff'], A:['単独測位','#00d2e6'], D:['DGNSS','#ffdc00'], F:['RTK浮動','#ff8c00'], R:['RTK固定','#ff2828'],
+                E:['推測航法','#aaaaaa'], M:['手動','#aaaaaa'], S:['シミュレータ','#aaaaaa'] };
+const BINS = 32;
+const $ = id => document.getElementById(id);
+const msg = t => $('msg').textContent = t;
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+let map, info, data = [], markers = [], poly = null, needFit = false;
+const iconCache = {};
+
+try { $('key').value = localStorage.getItem('gmaps_key') || ''; } catch (e) {}
+window.gm_authFailure = () => msg('APIキーが拒否されました(キーの制限・課金設定を確認してください)');
+
+// ---------- Google Maps 読み込み ----------
+function loadMaps(key) {
+  return new Promise((res, rej) => {
+    if (window.google && google.maps) return res();
+    window.__initMap = res;
+    const s = document.createElement('script');
+    s.src = 'https://maps.googleapis.com/maps/api/js?key=' + encodeURIComponent(key) + '&callback=__initMap&v=weekly';
+    s.onerror = () => rej(new Error('Google Mapsを読み込めませんでした'));
+    document.head.appendChild(s);
+  });
+}
+$('btnMap').onclick = async () => {
+  const k = $('key').value.trim();
+  if (!k) { msg('APIキーを入力してください'); return; }
+  try { localStorage.setItem('gmaps_key', k); } catch (e) {}
+  try {
+    await loadMaps(k);
+    if (!map) {
+      map = new google.maps.Map($('map'), { center: { lat: 35.68, lng: 139.76 }, zoom: 5, streetViewControl: false });
+      info = new google.maps.InfoWindow();
+    }
+    msg('地図を表示しました'); draw();
+  } catch (e) { msg(e.message); }
+};
+if ($('key').value) $('btnMap').click();
+
+// ---------- Excel/CSV 読み込み ----------
+$('file').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const wb = XLSX.read(await f.arrayBuffer(), { type: 'array' });
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: '' });
+    data = parse(rows); needFit = true;
+    msg(`${data.length}件を読み込みました` + (map ? '' : '(先に「地図を表示」を押してください)'));
+    draw();
+  } catch (err) { msg('読み込み失敗: ' + err.message); }
+};
+
+function parse(rows) {
+  const h = (rows[0] || []).map(x => String(x).trim().toLowerCase());
+  const col = (...n) => h.findIndex(x => n.includes(x));
+  const c = { t: col('受信時刻(iphone)', 'phone_time'), d: col('日付(utc)', 'date_utc'), tm: col('時刻(utc)', 'time_utc'),
+              lat: col('緯度', 'lat'), lon: col('経度', 'lon'), alt: col('高度(m)', 'alt_m'), sp: col('速度(km/h)', 'speed_kmh'),
+              mode: col('モード', 'mode'), sat: col('衛星数', 'sat'), hdop: col('hdop') };
+  if (c.lat < 0 || c.lon < 0) throw new Error('「緯度」「経度」の列が見つかりません');
+  const num = (r, i) => (i >= 0 && r[i] !== '' && isFinite(Number(r[i]))) ? Number(r[i]) : NaN;
+  const out = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    const lat = num(r, c.lat), lon = num(r, c.lon);
+    if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) continue;
+    out.push({ lat, lon, alt: num(r, c.alt), speed: num(r, c.sp), sat: num(r, c.sat), hdop: num(r, c.hdop),
+               mode: c.mode >= 0 ? String(r[c.mode]).trim().toUpperCase().charAt(0) : '',
+               time: c.t >= 0 ? r[c.t] : [c.d >= 0 ? r[c.d] : '', c.tm >= 0 ? r[c.tm] : ''].join(' ').trim() });
+  }
+  return out;
+}
+
+// ---------- ◎ アイコン(外側=高度、内側=モード) ----------
+function icon(bin, mode, size) {
+  const key = bin + '|' + mode + '|' + size;
+  if (iconCache[key]) return iconCache[key];
+  const ring = bin < 0 ? '#999999' : `hsl(${Math.round(240 - 240 * bin / (BINS - 1))},95%,48%)`;
+  const dot = (MODES[mode] || [0, '#aaaaaa'])[1];
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 28 28">` +
+    `<circle cx="14" cy="14" r="10.5" fill="none" stroke="#fff" stroke-width="6.5"/>` +
+    `<circle cx="14" cy="14" r="10.5" fill="none" stroke="${ring}" stroke-width="4.5"/>` +
+    `<circle cx="14" cy="14" r="5.8" fill="#fff"/><circle cx="14" cy="14" r="4.6" fill="${dot}"/></svg>`;
+  return iconCache[key] = { url: 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(svg),
+    scaledSize: new google.maps.Size(size, size), anchor: new google.maps.Point(size / 2, size / 2) };
+}
+
+// ---------- 描画 ----------
+function draw() {
+  if (!map || !data.length) return;
+  markers.forEach(m => m.setMap(null)); markers = [];
+  if (poly) { poly.setMap(null); poly = null; }
+
+  let lo = Infinity, hi = -Infinity;
+  for (const d of data) if (isFinite(d.alt)) { if (d.alt < lo) lo = d.alt; if (d.alt > hi) hi = d.alt; }
+  if (!isFinite(lo)) { lo = 0; hi = 1; }
+  const uMin = parseFloat($('amin').value), uMax = parseFloat($('amax').value);
+  if (isFinite(uMin)) lo = uMin;
+  if (isFinite(uMax)) hi = uMax;
+  if (hi <= lo) hi = lo + 1;
+  $('lo').textContent = lo.toFixed(1) + ' m(低)'; $('hi').textContent = hi.toFixed(1) + ' m(高)';
+
+  const size = parseInt($('size').value, 10);
+  const bounds = new google.maps.LatLngBounds();
+  for (const d of data) {
+    const pos = { lat: d.lat, lng: d.lon };
+    const bin = isFinite(d.alt) ? Math.round(Math.min(1, Math.max(0, (d.alt - lo) / (hi - lo))) * (BINS - 1)) : -1;
+    const m = new google.maps.Marker({ position: pos, map, icon: icon(bin, d.mode, size) });
+    m.addListener('click', () => {
+      const f = (v, n, u) => isFinite(v) ? v.toFixed(n) + u : '-';
+      info.setContent(`<div style="font-size:13px;line-height:1.5"><b>${esc(d.time)}</b><br>` +
+        `緯度 ${d.lat}<br>経度 ${d.lon}<br>高度 ${f(d.alt, 1, ' m')}<br>速度 ${f(d.speed, 1, ' km/h')}<br>` +
+        `モード ${esc(d.mode)} ${esc((MODES[d.mode] || ['', ''])[0])}<br>衛星数 ${f(d.sat, 0, '')} / HDOP ${f(d.hdop, 1, '')}</div>`);
+      info.open(map, m);
+    });
+    markers.push(m); bounds.extend(pos);
+  }
+  if ($('line').checked) {
+    poly = new google.maps.Polyline({ path: data.map(d => ({ lat: d.lat, lng: d.lon })), map,
+      strokeColor: '#555', strokeOpacity: .6, strokeWeight: 2, clickable: false });
+  }
+  if (needFit) { map.fitBounds(bounds); needFit = false; }
+}
+['amin', 'amax', 'size', 'line'].forEach(id => $(id).addEventListener('input', draw));
+</script>
+</body>
+</html>
